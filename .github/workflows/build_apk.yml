@@ -26,13 +26,81 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Configure release signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
+        run: |
+          python3 - <<'PY'
+          import base64
+          import binascii
+          import os
+          import sys
+
+          required = ["KEYSTORE_BASE64", "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD"]
+          missing = [name for name in required if not os.environ.get(name, "").strip()]
+          if missing:
+              sys.exit(
+                  "Missing required GitHub Actions secret(s): "
+                  + ", ".join(missing)
+                  + ". Add them under Settings -> Secrets and variables -> Actions."
+              )
+
+          raw_b64 = "".join(os.environ["KEYSTORE_BASE64"].split())
+          try:
+              keystore_bytes = base64.b64decode(raw_b64, validate=True)
+          except (binascii.Error, ValueError) as exc:
+              sys.exit(f"KEYSTORE_BASE64 is not valid base64: {exc}")
+
+          keystore_path = os.environ["KEYSTORE_PATH"]
+          with open(keystore_path, "wb") as f:
+              f.write(keystore_bytes)
+          os.chmod(keystore_path, 0o600)
+
+          def escape_properties_value(val: str) -> str:
+              out = []
+              for i, ch in enumerate(val):
+                  if ch == "\\":
+                      out.append("\\\\")
+                  elif ch == "\t":
+                      out.append("\\t")
+                  elif ch == "\n":
+                      out.append("\\n")
+                  elif ch == "\r":
+                      out.append("\\r")
+                  elif ch == "\f":
+                      out.append("\\f")
+                  elif i == 0 and ch == " ":
+                      out.append("\\ ")
+                  else:
+                      out.append(ch)
+              return "".join(out)
+
+          props_path = "frontend/android/key.properties"
+          entries = [
+              ("storeFile", keystore_path),
+              ("storePassword", os.environ["KEYSTORE_PASSWORD"]),
+              ("keyAlias", os.environ["KEY_ALIAS"]),
+              ("keyPassword", os.environ["KEY_PASSWORD"]),
+          ]
+          with open(props_path, "w", encoding="utf-8") as f:
+              for key, value in entries:
+                  f.write(f"{key}={escape_properties_value(value)}\n")
+          os.chmod(props_path, 0o600)
+          PY
+
+          keytool -list -keystore "$KEYSTORE_PATH" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS"
+
       - name: Install dependencies
         working-directory: frontend
         run: flutter pub get
 
       - name: Build release APK (android-arm64)
         working-directory: frontend
-        run: flutter build apk --release --target-platform android-arm64
+        run: flutter build apk --release --target-platform android-arm64 --build-number=${{ github.run_number }}
 
       - name: Upload ARM64 release APK
         uses: actions/upload-artifact@v4
@@ -40,3 +108,9 @@ jobs:
           name: app-release-arm64
           path: frontend/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
+
+      - name: Clean up signing files
+        if: always()
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
+        run: rm -f "$KEYSTORE_PATH" frontend/android/key.properties
